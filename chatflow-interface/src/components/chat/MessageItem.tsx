@@ -37,7 +37,11 @@ import { ActionsView, AppsStatusView, AskView, JobCardsView } from "./AiCards";
 import { config } from "@/lib/config";
 import { nativeHeaders } from "@/lib/native";
 
-export function MessageItem({ msg }: { msg: ChatMessage }) {
+import { memo } from "react";
+
+// Optimization: Using React.memo prevents unnecessary re-renders of all messages
+// when new messages are added to the list or when the composer state changes.
+export const MessageItem = memo(function MessageItem({ msg }: { msg: ChatMessage }) {
   const isUser = msg.role === "user";
   if (isUser) {
     return (
@@ -93,7 +97,7 @@ export function MessageItem({ msg }: { msg: ChatMessage }) {
       </div>
     </div>
   );
-}
+});
 
 function BotText({ msg }: { msg: TextMessage }) {
   const [copied, setCopied] = useState(false);
