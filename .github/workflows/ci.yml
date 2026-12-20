@@ -21,8 +21,18 @@ jobs:
       - run: npm ci
       - name: Type check
         run: npm run typecheck
+      - name: Install test browser
+        run: npx playwright install --with-deps chromium
       - name: Tests
-        run: npm test
+        run: npm test -- --reporter=default --reporter=json --outputFile=artifacts/backend-regressions.json
+      - name: Upload regression results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-regression-results
+          path: backend/artifacts/backend-regressions.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   frontend:
     runs-on: ubuntu-latest

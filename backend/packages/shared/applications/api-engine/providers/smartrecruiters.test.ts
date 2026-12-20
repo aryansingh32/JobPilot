@@ -48,6 +48,9 @@ describe('SmartRecruitersApiProvider', () => {
     expect(result.success).toBe(true);
     expect(result.confirmationId).toBe('candidate-sr-7788');
     expect(result.receiptHash).toBeDefined();
+    const body = JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[0][1]?.body));
+    expect(body.location).toEqual({ city: 'Nashville' });
+    expect(body).not.toHaveProperty('consent');
   });
 });
 

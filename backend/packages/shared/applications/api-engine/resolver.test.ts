@@ -96,7 +96,7 @@ describe('QuestionResolver', () => {
       ],
     };
 
-    const answers = QuestionResolver.resolveAll([qAuth, qSpons], mockCandidate);
+    const answers = QuestionResolver.resolveAll([qAuth, qSpons], mockCandidate, 'United States');
     expect(answers.work_auth).toBe(101);
     expect(answers.sponsorship).toBe(202);
   });
@@ -228,3 +228,65 @@ describe('QuestionResolver', () => {
   });
 });
 
+
+describe('P0 candidate grounding regressions', () => {
+  const question = (label: string, type = 'input_text', values?: {label: string; value: string}[]): QuestionDefinition => ({
+    id: label, label, required: true, fields: [{ name: label, type, values }],
+  });
+
+  it('does not use a resume as a transcript or a cover letter', () => {
+    const result = QuestionResolver.resolveAllDetailed([
+      question('Resume', 'input_file'), question('Transcript', 'input_file'), question('Cover letter', 'input_file'),
+    ], mockCandidate);
+    expect(result.unresolvedRequired.map((q) => q.id)).toEqual(['Transcript', 'Cover letter']);
+  });
+
+  it('requires an actual cover letter and allows a text alternative', () => {
+    const q = question('Cover letter', 'input_file');
+    q.fields.push({ name: 'cover_letter_text', type: 'textarea' });
+    expect(QuestionResolver.resolveAllDetailed([q], mockCandidate).requiresUserAction).toBe(true);
+    const candidate = { ...mockCandidate, coverLetter: { text: 'Verified profile based letter' } };
+    expect(QuestionResolver.resolveAllDetailed([q], candidate).requiresUserAction).toBe(false);
+    expect(QuestionResolver.resolveAllDetailed([question('Cover letter', 'input_file')], candidate).requiresUserAction).toBe(true);
+  });
+
+  it('keeps current salary separate from expected salary', () => {
+    expect(QuestionResolver.resolveAllDetailed([question('Current salary')], mockCandidate).requiresUserAction).toBe(true);
+    const candidate = { ...mockCandidate, work: { ...mockCandidate.work, currentSalary: '$100,000' } };
+    expect(QuestionResolver.resolveAll([question('Current salary')], candidate)['Current salary']).toBe('$100,000');
+  });
+
+  it('does not substitute an immediate start for an unavailable notice period', () => {
+    const q = question('Notice period', 'select', [{ label: 'Immediate', value: 'now' }]);
+    expect(QuestionResolver.resolveAllDetailed([q], mockCandidate).requiresUserAction).toBe(true);
+  });
+
+  it('rejects country and answer-bank values outside the provider choices', () => {
+    const q = question('Country', 'select', [{ label: 'India', value: 'IN' }]);
+    expect(QuestionResolver.resolveAllDetailed([q], mockCandidate).requiresUserAction).toBe(true);
+  });
+
+  it('does not choose a legal answer or the first available option as a default', () => {
+    expect(QuestionResolver.pickSafeOptionDefault('I consent', [{ label: 'Yes', value: 'yes' }])).toBeUndefined();
+    expect(QuestionResolver.matchOption([{ label: 'Not authorized', value: 'not_auth' }], 'No')).toBeUndefined();
+  });
+});
+
+it('does not infer job-country authorization from country of residence', () => {
+  const question: QuestionDefinition = { id: 'work', label: 'Are you legally authorized to work?', required: true,
+    fields: [{ name: 'work', type: 'input_text' }] };
+  expect(QuestionResolver.resolveAllDetailed([question], mockCandidate).requiresUserAction).toBe(true);
+  expect(QuestionResolver.resolveAll([question], mockCandidate, 'United States').work).toBe('Yes');
+});
+
+it('does not treat arbitrary compound required fields as alternatives', () => {
+  const question: QuestionDefinition = { id: 'compound', label: 'Email', required: true,
+    fields: [{ name: 'email', type: 'input_text' }, { name: 'proof', type: 'input_file' }] };
+  expect(QuestionResolver.resolveAllDetailed([question], mockCandidate).requiresUserAction).toBe(true);
+});
+
+it('requires choices before resolving a required select', () => {
+  const question: QuestionDefinition = { id: 'country', label: 'Country', required: true,
+    fields: [{ name: 'country', type: 'select', values: [] }] };
+  expect(QuestionResolver.resolveAllDetailed([question], mockCandidate).requiresUserAction).toBe(true);
+});

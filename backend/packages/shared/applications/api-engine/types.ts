@@ -121,6 +121,14 @@ export interface QuestionDefinition {
   fields: QuestionField[];
 }
 
+/** Discovery evidence is separate from provider recognition and submission support. */
+export interface SchemaDiscovery {
+  status: 'complete' | 'partial' | 'unknown';
+  source: 'public_api' | 'baseline';
+  questions: QuestionDefinition[];
+  reason?: string;
+}
+
 export type SubmissionState =
   | 'simulated'
   | 'submission_accepted'
@@ -134,6 +142,7 @@ export interface ApiSubmissionResult {
   submissionState: SubmissionState;
   requiresUserAction?: boolean;
   unresolvedQuestions?: QuestionDefinition[];
+  schemaDiscovery?: SchemaDiscovery;
   statusCode?: number;
   confirmationId?: string;
   referenceNumber?: string;

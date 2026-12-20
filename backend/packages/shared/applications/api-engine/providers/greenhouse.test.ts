@@ -131,3 +131,24 @@ describe('GreenhouseApiProvider', () => {
   });
 });
 
+
+describe('Greenhouse discovery evidence', () => {
+  beforeEach(() => vi.restoreAllMocks());
+  const target = { url: 'https://boards.greenhouse.io/example/jobs/123', title: 'Engineer' };
+  it('distinguishes an explicitly empty questionnaire from a missing one', async () => {
+    const request = vi.spyOn(globalThis, 'fetch');
+    request.mockResolvedValueOnce(new Response(JSON.stringify({ questions: [] })));
+    expect((await new GreenhouseApiProvider().discoverSchema(target)).status).toBe('complete');
+    request.mockResolvedValueOnce(new Response(JSON.stringify({ id: 123 })));
+    expect((await new GreenhouseApiProvider().discoverSchema(target)).status).toBe('unknown');
+  });
+  it('includes location questions and exposes unparsed consent as partial', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
+      questions: [], location_questions: [{ label: 'City', required: true, fields: [{ name: 'location', type: 'input_text' }] }],
+      data_compliance: [{ requires_consent: true }],
+    })));
+    const schema = await new GreenhouseApiProvider().discoverSchema(target);
+    expect(schema.status).toBe('partial');
+    expect(schema.questions.map((q) => q.label)).toEqual(['City']);
+  });
+});

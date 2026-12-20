@@ -52,8 +52,8 @@ export class SmartRecruitersApiProvider extends BaseAtsProvider {
       email: candidate.personal.email,
       phoneNumber: candidate.personal.phone || undefined,
       location: {
-        city: candidate.personal.city || 'San Francisco',
-        country: candidate.personal.country || 'United States',
+        city: candidate.personal.city || undefined,
+        country: candidate.personal.country || undefined,
       },
       web: {
         linkedin: candidate.personal.linkedin,
@@ -67,7 +67,6 @@ export class SmartRecruitersApiProvider extends BaseAtsProvider {
           type: 'RESUME',
         },
       ],
-      consent: true,
       answers: resolvedAnswers,
     };
 

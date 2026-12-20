@@ -1,5 +1,5 @@
 import { BaseAtsProvider } from './base.js';
-import type { AtsApiType, JobTarget, CandidateProfile, ApiSubmissionResult, QuestionDefinition, QuestionOption } from '../types.js';
+import type { AtsApiType, JobTarget, CandidateProfile, ApiSubmissionResult, QuestionDefinition, QuestionOption, SchemaDiscovery } from '../types.js';
 import { QuestionResolver } from '../resolver.js';
 import { createHash } from 'crypto';
 
@@ -32,8 +32,13 @@ export class GreenhouseApiProvider extends BaseAtsProvider {
    * Fetches the dynamic question schema directly from Greenhouse's public Job Board API.
    */
   async fetchSchema(target: JobTarget): Promise<QuestionDefinition[]> {
+    return (await this.discoverSchema(target)).questions;
+  }
+
+  override async discoverSchema(target: JobTarget): Promise<SchemaDiscovery> {
+    const unknown = (reason: string): SchemaDiscovery => ({ status: 'unknown', source: 'public_api', questions: [], reason });
     const { boardToken, jobId } = this.extractTokens(target);
-    if (!boardToken || !jobId) return [];
+    if (!boardToken || !jobId) return unknown('Missing board token or job ID');
 
     try {
       const url = `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(boardToken)}/jobs/${encodeURIComponent(jobId)}?questions=true`;
@@ -42,11 +47,17 @@ export class GreenhouseApiProvider extends BaseAtsProvider {
         signal: AbortSignal.timeout(10_000),
       });
 
-      if (!res.ok) return [];
-      const data = (await res.json()) as { questions?: GreenhouseQuestionRaw[] };
-      if (!Array.isArray(data.questions)) return [];
+      if (!res.ok) return unknown(`Questionnaire request failed with HTTP ${res.status}`);
+      const data = (await res.json()) as { questions?: GreenhouseQuestionRaw[]; location_questions?: GreenhouseQuestionRaw[]; demographic_questions?: unknown; data_compliance?: unknown };
+      if (!Array.isArray(data.questions)) return unknown('Response did not include a questionnaire');
+      const rawQuestions = [...data.questions, ...(data.location_questions ?? [])];
+      if (rawQuestions.some((q) => !q || typeof q.label !== 'string' || typeof q.required !== 'boolean'
+        || !Array.isArray(q.fields) || !q.fields.length
+        || q.fields.some((f) => !f || typeof f.name !== 'string' || typeof f.type !== 'string'))) {
+        return unknown('Questionnaire contains malformed field definitions');
+      }
 
-      return data.questions.map((q, idx) => ({
+      const questions = rawQuestions.map((q, idx) => ({
         id: q.fields[0]?.name || `q_${idx}`,
         label: this.decodeHtml(q.label),
         required: q.required,
@@ -59,8 +70,14 @@ export class GreenhouseApiProvider extends BaseAtsProvider {
             : undefined,
         })),
       }));
+      const hasAdditionalRequirements = [data.demographic_questions, data.data_compliance]
+        .some((section) => section != null && (!Array.isArray(section) || section.length > 0));
+      return {
+        status: hasAdditionalRequirements ? 'partial' : 'complete', source: 'public_api', questions,
+        ...(hasAdditionalRequirements ? { reason: 'Additional demographic or consent requirements need browser discovery.' } : {}),
+      };
     } catch {
-      return [];
+      return unknown('Questionnaire request or parsing failed');
     }
   }
 

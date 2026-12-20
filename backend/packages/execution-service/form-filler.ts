@@ -1376,8 +1376,37 @@ export type Landed = { state: 'ok' | 'reformatted' | 'truncated' | 'rejected'; a
 
 /** What a text box / select actually holds now, compared with what was typed (masks reformat; limits truncate; scripts reject). */
 export async function verifyFilled(page: Page, field: FormField, wanted: string): Promise<Landed | null> {
-  if (['file', 'radio', 'checkbox', 'captcha'].includes(field.type) || field.type === 'combobox') return null;
+  if (field.type === 'captcha') return null;
+  if (field.type === 'datesplit') {
+    const expected = parseDateParts(wanted);
+    if (!expected) return { state: 'rejected', actual: '' };
+    const parts = await surface(page).locator(`[data-jp-field="${field.idx}"][data-jp-part]`).evaluateAll((nodes) =>
+      nodes.map((node) => ({ part: node.getAttribute('data-jp-part')!, value: (node as HTMLInputElement).value })));
+    const valid = parts.length > 0 && parts.every(({ part, value }) => value.trim() !== ''
+      && Number(value) === Number(expected[part as keyof typeof expected]));
+    return { state: valid ? 'ok' : 'rejected', actual: parts.map((p) => p.value).join('/') };
+  }
+  if (field.type === 'radio') {
+    const selected = await surface(page).locator(`[data-jp-field="${field.idx}"][data-jp-opt]`).evaluateAll((nodes) =>
+      nodes.filter((node) => (node as HTMLInputElement).checked || node.getAttribute('aria-checked') === 'true'
+        || node.getAttribute('aria-pressed') === 'true' || node.getAttribute('aria-selected') === 'true')
+        .map((node) => Number(node.getAttribute('data-jp-opt'))));
+    const actual = selected.map((i) => field.options[i]).join(' | ');
+    return { state: selected.length === 1 && actual === wanted ? 'ok' : 'rejected', actual };
+  }
   const loc = await locate(page, field);
+  if (field.type === 'combobox') {
+    const actual = await shownValue(loc);
+    return { state: await committed(loc, wanted) ? 'ok' : 'rejected', actual: actual.text };
+  }
+  if (field.type === 'file') {
+    const files = await loc.evaluate((el) => Array.from((el as HTMLInputElement).files ?? []).map((f) => ({ name: f.name, size: f.size })));
+    return { state: files.length > 0 && files.every((f) => f.size > 0) ? 'ok' : 'rejected', actual: files.map((f) => f.name).join(', ') };
+  }
+  if (field.type === 'checkbox') {
+    const checked = await loc.isChecked();
+    return { state: checked === /^yes$/i.test(wanted) ? 'ok' : 'rejected', actual: checked ? 'Yes' : 'No' };
+  }
   const actual = await loc.evaluate((el) => {
     const e = el as HTMLInputElement | HTMLSelectElement;
     return e.tagName === 'SELECT' ? (e as HTMLSelectElement).selectedOptions[0]?.text ?? '' : (e.value ?? '');
@@ -1385,12 +1414,18 @@ export async function verifyFilled(page: Page, field: FormField, wanted: string)
   if (actual === null) return null;
   const flat = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
   const a = actual.trim();
-  if (a === wanted.trim() || flat(a) === flat(wanted)) return { state: a === wanted.trim() ? 'ok' : 'reformatted', actual: a };
+  if (a === wanted.trim()) return { state: 'ok', actual: a };
+  const spaced = (text: string) => text.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (spaced(a) === spaced(wanted)) return { state: 'reformatted', actual: a };
+  // Punctuation is significant in email addresses, URLs and numeric answers.
+  // Only a phone control may normalize punctuation while preserving digits.
+  if ((field.type === 'tel' || /\b(phone|mobile|telephone)\b/i.test(field.label))
+    && /\d/.test(wanted) && a.replace(/\D/g, '') === wanted.replace(/\D/g, '')) {
+    return { state: 'reformatted', actual: a };
+  }
   if (!flat(a)) return { state: 'rejected', actual: a };
-  if (flat(wanted).startsWith(flat(a))) return { state: 'truncated', actual: a };
-  // A phone / date mask that re-spaced or re-ordered the same digits is the same value.
-  if (/^\d+$/.test(flat(wanted)) && flat(a) === flat(wanted)) return { state: 'reformatted', actual: a };
-  return { state: 'reformatted', actual: a };
+  if (flat(a).length < flat(wanted).length && flat(wanted).startsWith(flat(a))) return { state: 'truncated', actual: a };
+  return { state: 'rejected', actual: a };
 }
 
 /** Indexes of fields the page itself currently marks invalid (aria-invalid / browser validation / error row nearby). */
@@ -1406,4 +1441,39 @@ export async function invalidFieldIdx(page: Page): Promise<number[]> {
     });
     return [...out];
   }).catch(() => [] as number[]);
+}
+
+/** Rescan immediately before submission so changed indexes and new required fields cannot bypass review. */
+export async function verifyApplicationPage(
+  page: Page,
+  answers: Array<{ field: FormField; value: string }>,
+  allowPreviousPages = false,
+): Promise<FormField[]> {
+  const current = await scanForm(page);
+  const invalid = new Set(await invalidFieldIdx(page));
+  const unresolved: FormField[] = [];
+  const sameField = (a: FormField, b: FormField) => a.type === b.type && (
+    a.selector && b.selector ? a.selector === b.selector
+      : a.name && b.name ? a.name === b.name && a.label === b.label : a.label === b.label
+  );
+  for (const field of current) {
+    if (field.type === 'captcha') continue; // handled by the explicit challenge handoff
+    if (invalid.has(field.idx)) { unresolved.push(field); continue; }
+    const answer = [...answers].reverse().find((a) => sameField(a.field, field));
+    if (!answer) {
+      if (field.required) unresolved.push(field);
+      continue;
+    }
+    const result = await verifyFilled(page, field, answer.value).catch(() => null);
+    if (!result || result.state === 'rejected' || result.state === 'truncated') unresolved.push(field);
+  }
+  if (!allowPreviousPages) {
+    for (const answer of answers) {
+      if (answer.field.required && answer.field.type !== 'captcha' && !current.some((f) => sameField(answer.field, f))) {
+        unresolved.push(answer.field);
+      }
+    }
+    if (!current.length && !unresolved.length) throw new Error('Application form unavailable for verification');
+  }
+  return unresolved;
 }

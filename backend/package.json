@@ -34,7 +34,8 @@
     "verify:live-e2e": "node --import tsx scripts/verify-live-e2e.mjs",
     "typecheck": "tsc -p tsconfig.check.json",
     "clean": "rm -rf packages/*/dist tsconfig.tsbuildinfo",
-    "dev:admin": "node --import tsx packages/admin-service/server.ts"
+    "dev:admin": "node --import tsx packages/admin-service/server.ts",
+    "test:ats": "vitest run packages/shared/applications/api-engine packages/execution-service/form-browser.test.ts --maxWorkers=2 --reporter=default --reporter=json --outputFile=artifacts/ats-regressions.json"
   },
   "devDependencies": {
     "@types/aws-lambda": "^8.10.162",
