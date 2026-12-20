@@ -183,8 +183,21 @@ export class AtsApiClient {
 
     // 4. Fetch dynamic question schema from provider over HTTPS
     const tSchemaStart = performance.now();
-    const schema = await provider.fetchSchema(target);
+    const schemaDiscovery = await provider.discoverSchema(target);
+    const schema = schemaDiscovery.questions;
     const tSchemaFetchMs = Math.round(performance.now() - tSchemaStart);
+
+    if (schemaDiscovery.status !== 'complete') {
+      return {
+        success: false,
+        provider: provider.name,
+        submissionState: 'requires_user_action',
+        requiresUserAction: true,
+        schemaDiscovery,
+        durationMs: Math.round(performance.now() - t0),
+        error: schemaDiscovery.reason || 'Complete questionnaire unavailable; browser discovery is required.',
+      };
+    }
 
     // 5. Strict client-side validation & Question Resolution
     const tResStart = performance.now();
@@ -245,6 +258,7 @@ export class AtsApiClient {
         success: true,
         provider: provider.name,
         submissionState: 'simulated',
+        schemaDiscovery,
         durationMs: tTotalMs,
         timings: {
           tSchemaFetchMs,

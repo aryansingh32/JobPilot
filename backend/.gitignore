@@ -4,3 +4,5 @@ dist
 *.tsbuildinfo
 mnt/
 dump.rdb
+
+artifacts/

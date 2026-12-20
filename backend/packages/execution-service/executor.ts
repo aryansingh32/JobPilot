@@ -39,7 +39,7 @@ import { parkApplication, continueParked, type ParkState } from '../shared/appli
 import { getBool, getNumber } from '../shared/config/settings.js';
 import { randomBytes } from 'crypto';
 import {
-  buildAnswerBook, captchaImageFor, fillField, formSurface, invalidFieldIdx, verifyFilled, pickOption, untickedCheckbox, visibleClickChallenge, planAnswers, sourceOption, readComboOptions, readFormErrors, unsetRequiredLabels, realOptions, ruleFor, scanForm,
+  buildAnswerBook, captchaImageFor, fillField, formSurface, invalidFieldIdx, verifyFilled, verifyApplicationPage, pickOption, untickedCheckbox, visibleClickChallenge, planAnswers, sourceOption, readComboOptions, readFormErrors, unsetRequiredLabels, realOptions, ruleFor, scanForm,
   type FieldAnswer, type FormField,
   pageDiagnostic,
 } from './form-filler.js';
@@ -2046,6 +2046,10 @@ export const ACTION_HANDLERS: Record<string, ActionHandler> = {
         value = pick;
       }
       await fillField(ctx.page, { field: a.field, value });
+      const accepted = await verifyFilled(ctx.page, a.field, value).catch(() => null);
+      if (!accepted || accepted.state === 'rejected' || accepted.state === 'truncated') {
+        throw new Error(`The site did not accept the reviewed value for ${a.field.label || a.field.name}`);
+      }
       a.value = value;
       if (a.source !== 'profile') await answerMemory.remember(ctx.userId, a.field.label, value, 'user', { country: ctx.jobContext?.country }).catch(() => {});
     }
@@ -2054,36 +2058,16 @@ export const ACTION_HANDLERS: Record<string, ActionHandler> = {
   submitForm: async (step, ctx) => {
     // What was reviewed is what gets sent: re-check every answer right before submit.
     if (ctx.form) {
-      const now = await scanForm(ctx.page).catch(() => [] as FormField[]);
-      let fixed = 0;
-      const fixedLabels: string[] = [];
-      for (const a of ctx.form.answers) {
-        // Files, radios and typeahead dropdowns don't keep their value in the input itself.
-        if (a.key === 'resume' || a.field.type === 'radio' || a.field.type === 'combobox' || a.field.type === 'file') continue;
-        const cur = now.find((f) =>
-          a.field.selector ? f.selector === a.field.selector : f.label === a.field.label && f.type === a.field.type,
-        );
-        // Only a value that changed to something else is drift; an emptied box is a
-        // picker widget (Lever location/school) that keeps its choice elsewhere.
-        if (cur && cur.value.trim() && cur.value.trim() !== a.value.trim() && a.field.tag !== 'select') {
-          await fillField(ctx.page, a).catch(() => {});
-          fixed++;
-          fixedLabels.push(`${a.field.label}: "${cur.value.slice(0, 40)}" → "${a.value.slice(0, 40)}"`);
-        }
+      const unresolved = await verifyApplicationPage(ctx.page, ctx.form.answers, !!ctx.form.pages?.length);
+      const missing = [...ctx.form.missing, ...unresolved];
+      if (missing.length) {
+        const labels = [...new Set(missing.map((f) => f.label || f.name))];
+        await stage(ctx, 'diagnostic', { why: 'application fields not verified', labels });
+        throw new Error(`Nothing was sent: application fields need attention (${labels.join('; ')})`);
       }
-      if (fixed) logger.warn('submit:drift-corrected', { jobId: ctx.jobId, fixed });
-      // Required pickers that look filled but never registered a choice: pick them again, then report what is still empty.
-      let unset = await unsetRequiredLabels(ctx.page);
-      for (const label of unset) {
-        const a = ctx.form.answers.find((x) => x.field.label.replace(/\*/g, '').replace(/\s+/g, ' ').trim() === label);
-        if (a && a.field.type !== 'file') await fillField(ctx.page, a).catch((e) => logger.warn('submit:refill-failed', { jobId: ctx.jobId, label, error: String(e?.message ?? e).slice(0, 160) }));
-      }
-      if (unset.length) unset = await unsetRequiredLabels(ctx.page);
-      if (unset.length) logger.warn('submit:unset-required', { jobId: ctx.jobId, labels: unset });
-      // Where the answers came from: the share written without a model is a product metric (and a trust one).
       const sources: Record<string, number> = {};
       for (const a of ctx.form.answers) sources[a.source] = (sources[a.source] ?? 0) + 1;
-      await stage(ctx, 'verified', { answers: ctx.form.answers.length, sources, corrected: fixed, ...(unset.length ? { unset } : {}), ...(fixed ? { fields: fixedLabels } : {}) });
+      await stage(ctx, 'verified', { answers: ctx.form.answers.length, sources });
     }
     if (ctx.stopBeforeSubmit) {
       await stage(ctx, 'submit_skipped', { reason: 'test run' });
@@ -2757,9 +2741,6 @@ async function askAboutRejectedPage(step: ActionStep, ctx: ExecutionContext, ask
   return filled.length;
 }
 
-/** The site's version of a value carries different characters (not merely different punctuation). */
-const flatDiffers = (a: string, b: string) => a.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '') !== b.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-
 async function fillPage(
   step: ActionStep,
   ctx: ExecutionContext,
@@ -2806,20 +2787,17 @@ async function fillPage(
       }
       await fillField(ctx.page, a, file);
       // Did the page keep it? Masks reformat, limits truncate, scripts reject: say so instead of finding out at submit.
-      const landed = await verifyFilled(ctx.page, a.field, a.value).catch(() => null);
-      if (landed && landed.state === 'rejected' && a.key === 'phone') {
-        // A digits-only phone mask: retry once without spaces, dashes and the +.
+      let landed = await verifyFilled(ctx.page, a.field, a.value).catch(() => null);
+      if (landed?.state === 'rejected' && a.key === 'phone') {
+        // One bounded retry for digits-only phone masks.
         const digits = a.value.replace(/\D/g, '');
         await fillField(ctx.page, { ...a, value: digits }).catch(() => {});
-        const again = await verifyFilled(ctx.page, a.field, digits).catch(() => null);
-        if (again && again.state !== 'rejected') a.note = `the site stores this as ${again.actual}`;
-      } else if (landed && landed.state === 'truncated') {
-        a.note = `the site cut this to “${landed.actual.slice(0, 60)}”`;
-      } else if (landed && landed.state === 'rejected') {
-        a.note = 'the site did not keep this value';
-        logger.warn('autofill:value-rejected', { jobId: ctx.jobId, label: a.field.label });
-      } else if (landed && landed.state === 'reformatted' && flatDiffers(landed.actual, a.value)) {
-        a.note = `the site shows this as “${landed.actual.slice(0, 60)}”`;
+        landed = await verifyFilled(ctx.page, a.field, digits).catch(() => null);
+      }
+      if (!landed || landed.state === 'rejected' || landed.state === 'truncated') {
+        if (a.field.required && !missing.includes(a.field)) missing.push(a.field);
+        logger.warn('autofill:value-not-verified', { jobId: ctx.jobId, label: a.field.label, state: landed?.state ?? 'unknown' });
+        continue;
       }
       filled.push(a);
       await humanDelay(30, 90);
@@ -2987,13 +2965,29 @@ async function fillPage(
     const answer: FieldAnswer = { field, key: 'memory', value, source: 'user' };
     await fillField(ctx.page, answer);
     filled.push(answer);
+    const accepted = await verifyFilled(ctx.page, field, value).catch(() => null);
+    if (!accepted || accepted.state === 'rejected' || accepted.state === 'truncated') {
+      stillMissing.push(field);
+      continue;
+    }
     // An Aadhaar / Virtual ID number is never remembered.
     if (identityFieldKind(field.label, field.type) !== 'aadhaar') await answerMemory.remember(ctx.userId, field.label, value, 'user', { country: ctx.jobContext?.country }).catch(() => {});
     // Asked once: parents' names, date of birth, category… belong to the profile for every later portal.
     const govKey = govRuleFor(field.label.toLowerCase().replace(/[*✱]/g, ' ').replace(/\s+/g, ' ').trim());
     if (govKey) await saveGovAnswer(ctx, govKey, value);
   }
-  return { filled, stillMissing };
+  // Recheck every answer, including AI, user and prefilled values, after all
+  // changes. Conditional controls can reset an earlier value during filling.
+  const verified: FieldAnswer[] = [];
+  for (const answer of filled) {
+    const result = await verifyFilled(ctx.page, answer.field, answer.value).catch(() => null);
+    if (result && (result.state === 'ok' || result.state === 'reformatted')) {
+      verified.push(answer);
+    } else if (answer.field.required && !stillMissing.some((f) => f.idx === answer.field.idx)) {
+      stillMissing.push(answer.field);
+    }
+  }
+  return { filled: verified, stillMissing };
 }
 
 

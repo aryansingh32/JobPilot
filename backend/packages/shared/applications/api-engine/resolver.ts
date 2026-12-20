@@ -30,61 +30,36 @@ export class QuestionResolver {
     const warnings: string[] = [];
 
     for (const q of questions) {
-      // If the question is for Resume/CV and candidate has binary resume attached:
-      const hasResumeField = q.fields.some((f) => f.type === 'input_file' || f.name === 'resume' || f.name === 'cv');
-      const isResumeQuestion = hasResumeField || /resume|curriculum vitae|\bcv\b/i.test(q.label);
-      if (isResumeQuestion) {
-        if (candidate.resume && candidate.resume.buffer && candidate.resume.buffer.byteLength > 0) {
-          // Question is satisfied by multipart binary attachment
-          continue;
-        } else if (q.required) {
-          unresolvedRequired.push(q);
-          warnings.push('Mandatory resume/CV binary upload missing');
-          continue;
-        }
-      }
-
-      // If the question is for Cover Letter:
-      const isCoverLetter = /cover letter/i.test(q.label);
-      if (isCoverLetter) {
-        if (candidate.coverLetter?.text) {
-          const textField = q.fields.find((f) => f.type === 'textarea' || f.type === 'input_text');
-          if (textField) answers[textField.name] = candidate.coverLetter.text;
-        }
-        continue;
-      }
-
-      // A required question with no field metadata cannot be safely answered.
-      // Treat an incomplete schema as applicant action instead of silently
-      // submitting an empty value.
-      if (q.required && q.fields.length === 0) {
-        unresolvedRequired.push(q);
-        warnings.push(`Mandatory question "${q.label}" has no field metadata`);
-        continue;
-      }
-
+      // Provider fields within one question can be alternatives (file OR text).
+      // A resume can satisfy only a resume upload, never a transcript or cover letter.
+      const documentAlternatives = /\bresume\b|curriculum vitae|\bcv\b|cover[ _-]*(?:ing[ _-]*)?letter/i.test(q.label)
+        && q.fields.some((field) => field.type === 'input_file');
+      let resolvedFields = 0;
       for (const field of q.fields) {
-        if (field.type === 'input_file') continue;
-
-        const resolved = this.resolveField(q, field.name, field.type, field.values, candidate, jobCountry);
-        if (resolved !== undefined && resolved !== null && resolved !== '') {
-          answers[field.name] = resolved;
-        } else if (q.required) {
-          // Check if it's voluntary EEO disclosure where candidate has chosen to decline
-          const isEeo = /gender|sex|race|ethnicity|veteran|disability/i.test(q.label);
-          if (!q.required && isEeo && field.values && field.values.length > 0) {
-            const decline = field.values.find((o) => /decline|prefer not|wish not|not to disclose/i.test(o.label));
-            if (decline) {
-              answers[field.name] = decline.value;
-              continue;
-            }
+        if (field.type === 'input_file') {
+          const identity = `${q.label} ${field.name}`;
+          if (/cover[ _-]*(?:ing[ _-]*)?letter/i.test(identity)) {
+            if (candidate.coverLetter?.buffer?.byteLength) resolvedFields++;
+          } else if (/\bresume\b|curriculum vitae|\bcv\b/i.test(identity.replace(/_/g, ' '))) {
+            if (candidate.resume?.buffer?.byteLength) resolvedFields++;
           }
-
-          // Non-compete, criminal record, background checks, or custom technical questions:
-          // NEVER guess or default! Require explicit applicant action.
-          unresolvedRequired.push(q);
-          warnings.push(`Mandatory question "${q.label}" cannot be resolved from profile and requires applicant input`);
+          continue;
         }
+        const resolved = /cover[ _-]*(?:ing[ _-]*)?letter/i.test(q.label)
+          ? candidate.coverLetter?.text
+          : this.resolveField(q, field.name, field.type, field.values, candidate, jobCountry);
+        const missingOptions = /select|radio|checkbox/i.test(field.type) && !field.values?.length;
+        const valid = !missingOptions && resolved !== undefined && resolved !== null && String(resolved).trim() !== ''
+          && (!field.values?.length || field.values.some((option) => option.value === resolved));
+        if (valid) {
+          answers[field.name] = resolved!;
+          resolvedFields++;
+        }
+      }
+      const satisfied = resolvedFields > 0 && (documentAlternatives || resolvedFields === q.fields.length);
+      if (q.required && !satisfied) {
+        unresolvedRequired.push(q);
+        warnings.push(`Mandatory question "${q.label}" cannot be resolved from verified candidate information`);
       }
     }
 
@@ -130,7 +105,7 @@ export class QuestionResolver {
       return undefined;
     }
     if (this.matches(label, ['authorized to work', 'legal authorization', 'legally authorized', 'work authorization', 'eligible to work'])) {
-      const country = (jobCountry || candidate.personal.country || '').toLowerCase();
+      const country = (jobCountry || '').toLowerCase();
       const authorizedCountries = candidate.authorization?.authorizedCountries?.map((c) => c.toLowerCase()) ?? [];
       if (!country || !authorizedCountries.includes(country)) return undefined;
       return this.matchOption(options, 'Yes', ['yes', 'authorized', 'true']);
@@ -162,19 +137,6 @@ export class QuestionResolver {
     }
     if (this.matches(label, ['phone', 'mobile', 'telephone', 'cell', 'contact number'])) {
       return candidate.personal.phone;
-    }
-
-    // 2. Work Authorization & Visas (Evaluate before generic location/state)
-    if (this.matches(label, ['authorized to work', 'legal authorization', 'legally authorized', 'work authorization', 'eligible to work'])) {
-      const country = (jobCountry || candidate.personal.country || '').toLowerCase();
-      const authorizedCountries = candidate.authorization?.authorizedCountries?.map((c) => c.toLowerCase()) ?? [];
-      if (!country || !authorizedCountries.includes(country)) return undefined;
-      return this.matchOption(options, 'Yes', ['yes', 'authorized', 'true']);
-    }
-    if (this.matches(label, ['require sponsorship', 'require visa', 'need sponsorship', 'sponsorship for employment', 'future require sponsorship'])) {
-      const needs = candidate.authorization?.needsSponsorship;
-      if (needs === undefined) return undefined;
-      return this.matchOption(options, needs ? 'Yes' : 'No', needs ? ['yes'] : ['no', 'will not require']);
     }
 
     // 4. Location & Address
@@ -217,14 +179,17 @@ export class QuestionResolver {
     if (this.matches(label, ['notice period', 'availability', 'how soon can you start', 'start date'])) {
       const notice = candidate.work?.noticePeriod;
       if (!notice) return undefined;
-      return this.matchOption(options, notice, ['immediate', '2 weeks', '1 month', '30 days']) ?? notice;
+      return options?.length ? this.matchOption(options, notice) : notice;
     }
     if (this.matches(label, ['years of experience', 'total experience', 'overall experience'])) {
       const yoe = candidate.work?.yearsOfExperience;
       if (yoe === undefined) return undefined;
-      return this.matchOption(options, String(yoe), [`${yoe}`, `${yoe}+`]) ?? yoe;
+      return options?.length ? this.matchOption(options, String(yoe), [`${yoe}+`]) : yoe;
     }
-    if (this.matches(label, ['salary expectation', 'desired salary', 'expected compensation', 'expected ctc', 'current compensation', 'current ctc'])) {
+    if (this.matches(label, ['current compensation', 'current ctc', 'current salary'])) {
+      return candidate.work?.currentSalary;
+    }
+    if (this.matches(label, ['salary expectation', 'desired salary', 'expected compensation', 'expected ctc'])) {
       return candidate.work?.expectedSalary;
     }
 
@@ -236,10 +201,10 @@ export class QuestionResolver {
       return undefined;
     }
 
-    // 8. Answers Bank semantic lookup
+    // 8. Exact answer-bank lookup (broader intent matching requires scoped memory)
     if (candidate.answersBank) {
       for (const [key, val] of Object.entries(candidate.answersBank)) {
-        if (label.includes(key.toLowerCase()) || key.toLowerCase().includes(label)) {
+        if (label.trim() === key.toLowerCase().trim()) {
           if (options?.length) {
             return this.matchOption(options, val) ?? val;
           }
@@ -274,7 +239,7 @@ export class QuestionResolver {
     preferred: string,
     fallbackSubstrings: string[] = [],
   ): string | number | undefined {
-    if (!options || options.length === 0) return undefined;
+    if (!options || options.length === 0) return preferred;
 
     const normPref = preferred.toLowerCase().trim();
 
@@ -282,42 +247,26 @@ export class QuestionResolver {
     const exact = options.find((o) => o.label.toLowerCase().trim() === normPref);
     if (exact) return exact.value;
 
-    // Substring in label
-    const sub = options.find((o) => o.label.toLowerCase().includes(normPref) || normPref.includes(o.label.toLowerCase()));
-    if (sub) return sub.value;
-
-    // Fallback search tokens
-    for (const token of fallbackSubstrings) {
-      const match = options.find((o) => o.label.toLowerCase().includes(token));
-      if (match) return match.value;
-    }
+    // Exact provider value, or a whole-word label match. Never let "No" match
+    // "Not authorized" or choose an unrelated fallback when the fact is absent.
+    const byValue = options.find((o) => String(o.value).toLowerCase().trim() === normPref);
+    if (byValue) return byValue.value;
+    const tokens = [normPref, ...fallbackSubstrings.map((t) => t.toLowerCase().trim())];
+    const matches = options.filter((o) => tokens.some((token) => {
+      const label = o.label.toLowerCase().trim();
+      if (token === 'yes' || token === 'no') return label === token || label.startsWith(`${token},`) || label.startsWith(`${token} `);
+      return label === token;
+    }));
+    if (matches.length === 1) return matches[0].value;
 
     return undefined;
   }
 
   /**
-   * Picks a safe default for required dropdowns/radios when no answer is found.
+   * Compatibility hook: unknown required choices must be returned to the applicant.
    */
-  static pickSafeOptionDefault(questionLabel: string, options: QuestionOption[]): string | number {
-    const q = questionLabel.toLowerCase();
-
-    // For questions asking about restrictions, violations, or past issues -> default to "No"
-    if (q.includes('restriction') || q.includes('violation') || q.includes('felony') || q.includes('agreement') || q.includes('worked at')) {
-      const noOpt = options.find((o) => /^(no|false|0)$/i.test(o.label.trim()) || o.label.toLowerCase().startsWith('no'));
-      if (noOpt) return noOpt.value;
-    }
-
-    // For EEO / voluntary disclosures -> default to Decline
-    const decline = options.find((o) => /decline|prefer not|wish not|not to disclose/i.test(o.label));
-    if (decline) return decline.value;
-
-    // For yes/no questions -> check context
-    if (q.includes('authorized') || q.includes('eligible') || q.includes('consent') || q.includes('agree')) {
-      const yesOpt = options.find((o) => /^(yes|true|1)$/i.test(o.label.trim()) || o.label.toLowerCase().startsWith('yes'));
-      if (yesOpt) return yesOpt.value;
-    }
-
-    // Default to the first available option
-    return options[0].value;
+  static pickSafeOptionDefault(_questionLabel: string, _options: QuestionOption[]): undefined {
+    // No factual or legal answer is safe merely because it appears first.
+    return undefined;
   }
 }
