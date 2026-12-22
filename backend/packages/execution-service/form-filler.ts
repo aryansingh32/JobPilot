@@ -984,11 +984,15 @@ const locate = async (page: Page, field: FormField) => {
 
 /** The options belonging to this dropdown (its listbox), never other widgets' hidden lists. */
 async function optionsOf(page: Page, input: Locator) {
-  const owns = (await input.getAttribute('aria-controls').catch(() => null)) ?? (await input.getAttribute('aria-owns').catch(() => null));
-  if (owns) {
-    const scoped = surface(page).locator(`[id="${owns}"] [role="option"]`);
-    if (await scoped.count()) return scoped;
-  }
+  const ownedSelector = await input.evaluate((el) => {
+    const ids = [...new Set(
+      [el.getAttribute('aria-controls'), el.getAttribute('aria-owns')]
+        .filter(Boolean).join(' ').split(/\s+/).filter(Boolean),
+    )];
+    return ids.map((id) => `#${CSS.escape(id)} [role="option"]:visible`).join(', ');
+  });
+  // Ownership can precede async rendering. Never borrow another field's options.
+  if (ownedSelector) return surface(page).locator(ownedSelector);
   return surface(page).locator('[role="option"]:visible');
 }
 
@@ -1103,7 +1107,16 @@ async function walkToOption(page: Page, trigger: Locator, value: string): Promis
       const doc = el.ownerDocument;
       const active = doc.activeElement;
       const id = active?.getAttribute('aria-activedescendant') || el.getAttribute('aria-activedescendant');
-      const node = (id && doc.getElementById(id)) || doc.querySelector('[role="option"][aria-selected="true"], [role="option"][data-highlighted], [role="option"].selected, [role="option"][class*="focused" i]');
+      const ownedIds = [el.getAttribute('aria-controls'), el.getAttribute('aria-owns')]
+        .filter(Boolean).join(' ').split(/\s+/).filter(Boolean);
+      const roots = ownedIds.length ? ownedIds.map((key) => doc.getElementById(key)).filter((root): root is HTMLElement => !!root) : [doc];
+      const candidates = roots.flatMap((root) => Array.from(root.querySelectorAll('[role="option"]')));
+      const visible = candidates.filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+      });
+      const node = visible.find((option) => option.id === id)
+        ?? visible.find((option) => option.matches('[aria-selected="true"], [data-highlighted], .selected, [class*="focused" i]'));
       return (node?.textContent ?? '').replace(/\s+/g, ' ').trim();
     }).catch(() => '');
     if (!current || seen.has(current)) return null;
@@ -1158,14 +1171,14 @@ export async function fillField(page: Page, answer: { field: FormField; value: s
   if (field.type === 'combobox' && !['INPUT', 'TEXTAREA'].includes(await loc.evaluate((e) => e.tagName).catch(() => 'INPUT'))) {
     await loc.click({ timeout: 5_000 });
     await page.waitForTimeout(500);
-    let opts = surface(page).locator('[role="option"]:visible');
+    let opts = await optionsOf(page, loc);
     let list = await texts(opts);
     let want = pickOption(list, value);
     // Long or virtualised lists only render some options: type to narrow them down.
     if (!want) {
       await page.keyboard.type(value, { delay: 30 }).catch(() => {});
       await page.waitForTimeout(500);
-      opts = surface(page).locator('[role="option"]:visible');
+      opts = await optionsOf(page, loc);
       list = await texts(opts);
       want = pickOption(list, value);
     }
@@ -1191,7 +1204,7 @@ export async function fillField(page: Page, answer: { field: FormField; value: s
       opts = await optionsOf(page, loc);
       list = await texts(opts);
     }
-    // Pick the suggestion that matches; Enter only as a last resort.
+    // Commit only a matching suggestion; Enter on unmatched text can submit the form.
     let want = pickOption(list, value);
     // "Lucknow, Uttar Pradesh, India" found nothing: search the city alone and pick the entry in the right state/country
     // (a bare "Lucknow" would otherwise take the first hit, Lucknow, Ontario).
@@ -1213,13 +1226,8 @@ export async function fillField(page: Page, answer: { field: FormField; value: s
       await clearTyped(page, loc);
       throw new Error(`"${want}" would not stay selected for "${field.label}"`);
     }
-    await loc.press('Enter').catch(() => {});
-    await page.waitForTimeout(300);
-    if (!(await committed(loc, value))) {
-      await clearTyped(page, loc);
-      throw new Error(`No option matching "${value}" for "${field.label}"`);
-    }
-    return;
+    await clearTyped(page, loc);
+    throw new Error(`No option matching "${value}" for "${field.label}"`);
   }
   // Lever's "Current location": a text box that only counts once a suggestion from its dropdown is chosen.
   if (await loc.evaluate((e) => (e as HTMLInputElement).name === 'location' || /location-input/.test(e.className)).catch(() => false)) {
@@ -1388,9 +1396,8 @@ export async function verifyFilled(page: Page, field: FormField, wanted: string)
   if (a === wanted.trim() || flat(a) === flat(wanted)) return { state: a === wanted.trim() ? 'ok' : 'reformatted', actual: a };
   if (!flat(a)) return { state: 'rejected', actual: a };
   if (flat(wanted).startsWith(flat(a))) return { state: 'truncated', actual: a };
-  // A phone / date mask that re-spaced or re-ordered the same digits is the same value.
-  if (/^\d+$/.test(flat(wanted)) && flat(a) === flat(wanted)) return { state: 'reformatted', actual: a };
-  return { state: 'reformatted', actual: a };
+  // An unrelated value is not evidence of a successful fill.
+  return { state: 'rejected', actual: a };
 }
 
 /** Indexes of fields the page itself currently marks invalid (aria-invalid / browser validation / error row nearby). */
