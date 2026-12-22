@@ -42,7 +42,7 @@ Created isolated PostgreSQL 16 and Redis 7 containers bound to loopback, generat
 
 `scripts/audit-recorder-e2e.mts` serves its own local non-ATS task form and validates: unauthenticated API rejection, worker discovery, remote click/type commands, captured data, deterministic compilation, draft persistence, queue dispatch, worker execution, and a receipt from the fixture. The expected receipt appears once during recording and once during replay. The script requires the test admin/worker and configured test database/Redis. It deliberately submits only to its own fixture.
 
-Baseline: **345 tests / 49 files passed**. Added real-browser and unit regressions; **383 tests / 61 files passed** on the final source changes. Backend typecheck and frontend production build are run. A new CI workflow runs these checks and installs Chromium for browser tests. CI execution itself must be confirmed on GitHub after the PR is opened.
+Baseline: **345 tests / 49 files passed**. Added real-browser and unit regressions; **383 tests / 61 files passed** on the final source changes. Backend typecheck and frontend production build are run. The existing CI workflow runs these checks and installs Chromium for browser tests. CI execution itself must be confirmed on GitHub after the PR is opened.
 
 Useful commands:
 
@@ -94,3 +94,11 @@ Priorities: maximize verified deterministic replay; avoid AI for already-mapped 
 10. **Operations:** exercise database restore, migration rollback, queue backpressure, long-session memory, provider outage/fallback, browser crashes and production-like load. Current tests do not establish production capacity or a success SLA.
 
 Ship these changes through review and staging. Keep unsupported sites and ambiguous outcomes visible rather than describing them as successful automated work.
+
+## Application filling follow-up
+
+- Autocomplete fields now fail and clear unmatched text instead of pressing Enter, which could accidentally submit the application.
+- Dropdown choices respect both ARIA ownership attributes, multiple referenced IDs, escaped IDs, and visibility. Delayed owned menus never fall back to another field's suggestions. Button dropdowns and keyboard selection use the same ownership boundary.
+- Verification rejects unrelated replacement values instead of calling them reformatted. Existing normalization and truncation detection remain.
+- Added six browser regression cases covering replacement values, native select mismatch, formatting/truncation, delayed and hidden owned options, button dropdown ownership, and prevention of unintended submission.
+- Consolidated CI into the existing workflow, pinned Ubuntu 24.04 for Playwright compatibility, and limited test concurrency. Cloud execution was unavailable during this follow-up; these new cases require the PR CI result before being counted as passing.
